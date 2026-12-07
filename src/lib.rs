@@ -1,240 +1,322 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! SigmaOS-service-isolation: service isolation component model.
+//! SigmaOS-service-isolation: per-service isolation audit.
 //!
-//! Real implementation: isolations, events, validation, deterministic storage.
-//! Replaces the placeholder stub.
+//! Parses sandbox/isolation directives from unit files and compares
+//! them against the *live* namespace state of the unit's main PID
+//! (`/proc/<pid>/ns/*` inode comparison vs our own process).
+//!
+//! Covered isolation knobs:
+//! - PrivateTmp=, PrivateDevices=, PrivateNetwork= (network ns)
+//! - ProtectSystem=, ProtectHome=, ProtectKernelTunables=
+//! - NoNewPrivileges=, RestrictNamespaces=, RestrictAddressFamilies=
+//! - CapabilityBoundingSet=, SystemCallFilter=
+//!
+//! Env: SIGMAOS_SYSTEMCTL (default "systemctl").
 
 use std::collections::BTreeMap;
-use std::fmt;
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Isolation {
-    pub id: String,
-    pub name: String,
-    pub kind: String,
-    pub detail: String,
+fn systemctl() -> String {
+    std::env::var("SIGMAOS_SYSTEMCTL").unwrap_or_else(|_| "systemctl".into())
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Event {
-    pub id: String,
-    pub subject: String,
-    pub detail: String,
-    pub timestamp: u64,
+fn run(args: &[&str]) -> Option<String> {
+    let out = Command::new(systemctl()).args(args).output().ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).to_string())
 }
 
-#[derive(Debug)]
-pub enum ServiceIsolationError {
-    EmptyIsolationName,
-    DuplicateIsolation(String),
-    EmptyEventSubject,
-    Io(std::io::Error),
-    CorruptLine(usize),
+/// Isolation directives parsed from a unit file's [Service] section.
+#[derive(Debug, Clone, Default)]
+pub struct IsolationProfile {
+    /// unit name.
+    pub unit: String,
+    /// key → raw value.
+    pub settings: BTreeMap<String, String>,
 }
 
-impl fmt::Display for ServiceIsolationError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::EmptyIsolationName => write!(f, "isolation name must not be empty"),
-            Self::DuplicateIsolation(id) => write!(f, "duplicate isolation {:?}", id),
-            Self::EmptyEventSubject => write!(f, "event subject must not be empty"),
-            Self::Io(e) => write!(f, "io error: {e}"),
-            Self::CorruptLine(n) => write!(f, "corrupt store line {n}"),
+/// Directives we track.
+pub const TRACKED: &[&str] = &[
+    "PrivateTmp",
+    "PrivateDevices",
+    "PrivateNetwork",
+    "ProtectSystem",
+    "ProtectHome",
+    "ProtectKernelTunables",
+    "ProtectKernelModules",
+    "ProtectKernelLogs",
+    "ProtectControlGroups",
+    "ProtectClock",
+    "ProtectHostname",
+    "ProtectProc",
+    "ProcSubset",
+    "NoNewPrivileges",
+    "RestrictNamespaces",
+    "RestrictRealtime",
+    "RestrictSUIDSGID",
+    "LockPersonality",
+    "MemoryDenyWriteExecute",
+    "SystemCallFilter",
+    "SystemCallArchitectures",
+    "CapabilityBoundingSet",
+    "AmbientCapabilities",
+    "RestrictAddressFamilies",
+    "PrivateUsers",
+    "PrivateMounts",
+    "MountFlags",
+    "UMask",
+    "KeyringMode",
+    "RemoveIPC",
+    "SystemCallErrorNumber",
+];
+
+/// Parse [Service] (and [Unit]/[Slice] where relevant) isolation keys.
+pub fn parse_isolation(unit: &str, text: &str) -> IsolationProfile {
+    let mut p = IsolationProfile {
+        unit: unit.to_string(),
+        settings: BTreeMap::new(),
+    };
+    let mut in_service = false;
+    let mut pending: Option<(String, String)> = None;
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.starts_with('[') {
+            in_service =
+                line == "[Service]" || line == "[Unit]" || line == "[Slice]" || line == "[Scope]";
+            continue;
         }
-    }
-}
-
-impl std::error::Error for ServiceIsolationError {}
-
-pub struct ServiceIsolation {
-    pub name: String,
-    isolations: BTreeMap<String, Isolation>,
-    events: BTreeMap<String, Event>,
-}
-
-impl ServiceIsolation {
-    pub fn new(name: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            isolations: BTreeMap::new(),
-            events: BTreeMap::new(),
+        if !in_service || line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
         }
-    }
-
-    pub fn add_isolation(&mut self, item: Isolation) -> Result<(), ServiceIsolationError> {
-        if item.name.trim().is_empty() {
-            return Err(ServiceIsolationError::EmptyIsolationName);
+        if let Some((key, mut acc)) = pending.take() {
+            let cont = line.trim_end_matches('\\').trim();
+            if !cont.is_empty() {
+                acc.push(' ');
+                acc.push_str(cont);
+            }
+            if !line.ends_with('\\') {
+                if TRACKED.contains(&key.as_str()) {
+                    p.settings.insert(key, acc);
+                }
+            } else {
+                pending = Some((key, acc));
+            }
+            continue;
         }
-        let id = item.id.clone();
-        if self.isolations.contains_key(&id) {
-            return Err(ServiceIsolationError::DuplicateIsolation(id.clone()));
-        }
-        self.isolations.insert(id, item);
-        Ok(())
-    }
-
-    pub fn isolation_count(&self) -> usize {
-        self.isolations.len()
-    }
-
-    pub fn get_isolation(&self, id: &str) -> Option<&Isolation> {
-        self.isolations.get(id)
-    }
-
-    pub fn add_event(&mut self, event: Event) -> Result<(), ServiceIsolationError> {
-        if event.subject.trim().is_empty() {
-            return Err(ServiceIsolationError::EmptyEventSubject);
-        }
-        self.events.insert(event.id.clone(), event);
-        Ok(())
-    }
-
-    pub fn event_count(&self) -> usize {
-        self.events.len()
-    }
-
-    pub fn get_event(&self, id: &str) -> Option<&Event> {
-        self.events.get(id)
-    }
-    /// Iterate all items in deterministic (id-sorted) order.
-    pub fn isolations(&self) -> impl Iterator<Item = &Isolation> {
-        self.isolations.values()
-    }
-
-    /// Iterate all events in deterministic (id-sorted) order.
-    pub fn events(&self) -> impl Iterator<Item = &Event> {
-        self.events.values()
-    }
-
-    /// Persist items and events to `path` in a tab-separated text format.
-    /// Field tabs/newlines are flattened to spaces on write.
-    pub fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
-        let flat = |s: &str| s.replace(['\t', '\n', '\r'], " ");
-        let mut out = String::new();
-        for it in self.isolations.values() {
-            out.push_str(&format!(
-                "M\t{}\t{}\t{}\t{}\n",
-                flat(&it.id),
-                flat(&it.name),
-                flat(&it.kind),
-                flat(&it.detail)
-            ));
-        }
-        for e in self.events.values() {
-            out.push_str(&format!(
-                "E\t{}\t{}\t{}\t{}\n",
-                flat(&e.id),
-                flat(&e.subject),
-                flat(&e.detail),
-                e.timestamp
-            ));
-        }
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(path, out)
-    }
-
-    /// Load items and events previously written by `save_to`.
-    /// Missing files yield an empty store; malformed lines are rejected.
-    pub fn load_from(path: &std::path::Path) -> Result<Self, ServiceIsolationError> {
-        let mut store = Self::new("default");
-        let text = match std::fs::read_to_string(path) {
-            Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(store),
-            Err(e) => return Err(ServiceIsolationError::Io(e)),
+        let Some((key, val)) = line.split_once('=') else {
+            continue;
         };
-        for (lineno, line) in text.lines().enumerate() {
-            let bad = || ServiceIsolationError::CorruptLine(lineno + 1);
-            let fields: Vec<&str> = line.split('\t').collect();
-            match fields.as_slice() {
-                ["M", id, name, kind, detail] => {
-                    store
-                        .add_isolation(Isolation {
-                            id: (*id).into(),
-                            name: (*name).into(),
-                            kind: (*kind).into(),
-                            detail: (*detail).into(),
-                        })
-                        .map_err(|_| bad())?;
+        let key = key.trim().to_string();
+        if !TRACKED.contains(&key.as_str()) {
+            continue;
+        }
+        let val = val.trim().to_string();
+        if val.ends_with('\\') {
+            pending = Some((key, val.trim_end_matches('\\').trim().to_string()));
+        } else {
+            p.settings.insert(key, val);
+        }
+    }
+    if let Some((key, acc)) = pending {
+        if TRACKED.contains(&key.as_str()) {
+            p.settings.insert(key, acc);
+        }
+    }
+    p
+}
+
+/// Whether a boolean-ish directive is enabled.
+pub fn is_enabled(profile: &IsolationProfile, key: &str) -> bool {
+    match profile.settings.get(key).map(String::as_str) {
+        Some("yes") | Some("true") | Some("1") => true,
+        // Non-empty non-"no" values ("full", "strict", "~", lists) count
+        // as enabled for hardening directives.
+        Some(v) if !v.is_empty() && v != "no" && v != "false" && v != "0" => true,
+        _ => false,
+    }
+}
+
+/// Live namespace isolation state for a PID.
+#[derive(Debug, Clone, Default)]
+pub struct NsState {
+    /// ns name → inode id (from readlink `type:[inode]`).
+    pub namespaces: BTreeMap<String, u64>,
+}
+
+/// Read `/proc/<pid>/ns/*` and return inode ids.
+pub fn read_ns(pid: u32) -> std::io::Result<NsState> {
+    let dir = PathBuf::from(format!("/proc/{pid}/ns"));
+    let mut namespaces = BTreeMap::new();
+    for entry in fs::read_dir(&dir)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().to_string();
+        if let Ok(target) = fs::read_link(entry.path()) {
+            // target like "mnt:[4026531832]"
+            let s = target.to_string_lossy().to_string();
+            if let Some(open) = s.find('[') {
+                if let Some(close) = s[open + 1..].find(']') {
+                    if let Ok(inode) = s[open + 1..open + 1 + close].parse::<u64>() {
+                        namespaces.insert(name, inode);
+                    }
                 }
-                ["E", id, subject, detail, ts] => {
-                    let timestamp = ts.parse::<u64>().map_err(|_| bad())?;
-                    store
-                        .add_event(Event {
-                            id: (*id).into(),
-                            subject: (*subject).into(),
-                            detail: (*detail).into(),
-                            timestamp,
-                        })
-                        .map_err(|_| bad())?;
-                }
-                _ => return Err(bad()),
             }
         }
-        Ok(store)
     }
+    Ok(NsState { namespaces })
+}
+
+/// Namespaces relevant to service isolation.
+pub const NS_OF_INTEREST: &[&str] = &["mnt", "net", "pid", "uts", "ipc", "user", "cgroup"];
+
+/// Compare a unit's live PID namespaces against the current process.
+/// Returns map ns-name → true if unshared (different inode).
+pub fn live_isolation(pid: u32) -> std::io::Result<BTreeMap<String, bool>> {
+    let svc = read_ns(pid)?;
+    let me = read_ns(std::process::id() as u32)?;
+    let mut out = BTreeMap::new();
+    for ns in NS_OF_INTEREST {
+        let unshared = match (svc.namespaces.get(*ns), me.namespaces.get(*ns)) {
+            (Some(a), Some(b)) => a != b,
+            (Some(_), None) => true,
+            _ => false,
+        };
+        out.insert(ns.to_string(), unshared);
+    }
+    Ok(out)
+}
+
+/// Get MainPID of a unit via systemctl.
+pub fn main_pid(unit: &str) -> Option<u32> {
+    let out = run(&["show", unit, "-p", "MainPID", "--value"])?;
+    out.trim().parse().ok().filter(|&p| p > 0)
+}
+
+/// Audit result: configured isolation vs live namespaces.
+#[derive(Debug)]
+pub struct AuditResult {
+    pub unit: String,
+    pub configured: IsolationProfile,
+    pub pid: Option<u32>,
+    /// ns → unshared (only when pid known and running).
+    pub live: Option<BTreeMap<String, bool>>,
+}
+
+impl AuditResult {
+    /// Configured-but-not-live mismatches worth flagging.
+    pub fn findings(&self) -> Vec<String> {
+        let mut v = Vec::new();
+        let Some(live) = &self.live else {
+            if self.pid.is_some() {
+                return vec!["live namespace check unavailable (pid exists but /proc unreadable — cross-uid?)".into()];
+            }
+            return vec!["unit not running — live check unavailable".into()];
+        };
+        // PrivateNetwork → net ns should differ.
+        if is_enabled(&self.configured, "PrivateNetwork") && live.get("net") == Some(&false) {
+            v.push("PrivateNetwork=yes but net namespace shared".into());
+        }
+        // PrivateTmp → mnt ns should differ (tmp is a mount ns feature).
+        if is_enabled(&self.configured, "PrivateTmp") && live.get("mnt") == Some(&false) {
+            v.push("PrivateTmp=yes but mount namespace shared".into());
+        }
+        // PrivateDevices → mnt ns differs too.
+        if is_enabled(&self.configured, "PrivateDevices") && live.get("mnt") == Some(&false) {
+            v.push("PrivateDevices=yes but mount namespace shared".into());
+        }
+        if v.is_empty() {
+            v.push("isolation consistent".into());
+        }
+        v
+    }
+}
+
+/// Audit a running unit: parse its unit file + check live namespaces.
+pub fn audit(unit: &str) -> Option<AuditResult> {
+    // Find unit file for parsing.
+    let fragment = run(&["show", unit, "-p", "FragmentPath", "--value"])
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let text = fragment
+        .as_ref()
+        .and_then(|p| fs::read_to_string(p).ok())
+        .unwrap_or_default();
+    let configured = parse_isolation(unit, &text);
+    let pid = main_pid(unit);
+    let live = pid.and_then(|p| live_isolation(p).ok());
+    Some(AuditResult {
+        unit: unit.to_string(),
+        configured,
+        pid,
+        live,
+    })
+}
+
+/// Score isolation strength: count enabled hardening directives.
+pub fn isolation_score(profile: &IsolationProfile) -> (usize, usize) {
+    let mut on = 0;
+    let mut total = 0;
+    for key in TRACKED {
+        total += 1;
+        if is_enabled(profile, key) {
+            on += 1;
+        }
+    }
+    (on, total)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn sample_isolation(id: &str, name: &str) -> Isolation {
-        Isolation {
-            id: id.into(),
-            name: name.into(),
-            kind: "default".into(),
-            detail: String::new(),
-        }
+    #[test]
+    fn parse_service_isolation() {
+        let text = "[Unit]\nDescription=x\n[Service]\nPrivateTmp=yes\n\
+                    ProtectSystem=strict\nNoNewPrivileges=yes\n\
+                    SystemCallFilter=@system-service ~@privileged\n\
+                    CapabilityBoundingSet=CAP_NET_BIND_SERVICE\n";
+        let p = parse_isolation("x.service", text);
+        assert_eq!(p.settings["PrivateTmp"], "yes");
+        assert_eq!(p.settings["ProtectSystem"], "strict");
+        assert!(p.settings["SystemCallFilter"].contains("@system-service"));
+        assert!(is_enabled(&p, "PrivateTmp"));
+        assert!(is_enabled(&p, "ProtectSystem"));
+        assert!(!is_enabled(&p, "PrivateDevices"));
     }
 
     #[test]
-    fn test_create() {
-        let m = ServiceIsolation::new("ServiceIsolation");
-        assert_eq!(m.name, "ServiceIsolation");
-        assert_eq!(m.isolation_count(), 0);
-        assert_eq!(m.event_count(), 0);
+    fn continuation_in_isolation() {
+        let text =
+            "[Service]\nSystemCallFilter=@system-service \\\n    @clock \\\n    ~@privileged\n";
+        let p = parse_isolation("x.service", text);
+        let f = &p.settings["SystemCallFilter"];
+        assert!(f.contains("@clock"));
+        assert!(f.contains("@privileged"));
     }
 
     #[test]
-    fn test_add_isolation() {
-        let mut m = ServiceIsolation::new("ServiceIsolation");
-        m.add_isolation(sample_isolation("a1", "Alpha")).unwrap();
-        assert_eq!(m.isolation_count(), 1);
-        assert!(m.get_isolation("a1").is_some());
+    fn ns_state_self() {
+        let me = read_ns(std::process::id() as u32).unwrap();
+        assert!(me.namespaces.contains_key("mnt"));
+        assert!(me.namespaces.contains_key("net"));
+        assert!(me.namespaces.contains_key("pid"));
     }
 
     #[test]
-    fn test_empty_name_rejected() {
-        let mut m = ServiceIsolation::new("ServiceIsolation");
-        assert!(m.add_isolation(sample_isolation("x", "   ")).is_err());
+    fn live_isolation_self_is_shared() {
+        let live = live_isolation(std::process::id() as u32).unwrap();
+        // Comparing process to itself: nothing unshared.
+        assert!(live.values().all(|&u| !u));
     }
 
     #[test]
-    fn test_duplicate_rejected() {
-        let mut m = ServiceIsolation::new("ServiceIsolation");
-        m.add_isolation(sample_isolation("x", "One")).unwrap();
-        assert!(m.add_isolation(sample_isolation("x", "Two")).is_err());
-    }
-
-    #[test]
-    fn test_event_validation() {
-        let mut m = ServiceIsolation::new("ServiceIsolation");
-        let bad = Event {
-            id: "e1".into(),
-            subject: "".into(),
-            detail: String::new(),
-            timestamp: 0,
-        };
-        assert!(m.add_event(bad).is_err());
-        let good = Event {
-            id: "e1".into(),
-            subject: "boot".into(),
-            detail: String::new(),
-            timestamp: 1,
-        };
-        m.add_event(good).unwrap();
-        assert_eq!(m.event_count(), 1);
+    fn score_counts() {
+        let text = "[Service]\nPrivateTmp=yes\nNoNewPrivileges=yes\n";
+        let p = parse_isolation("x.service", text);
+        let (on, total) = isolation_score(&p);
+        assert_eq!(on, 2);
+        assert!(total > 10);
     }
 }
