@@ -1,6 +1,6 @@
 ---
 name: sigmaos-service-isolation-maintenance
-description: Maintain SigmaOS-service-isolation (system): service isolation
+description: "Maintain SigmaOS-service-isolation (system): service isolation"
 ---
 
 # SigmaOS-service-isolation Maintenance & Parity Skill
