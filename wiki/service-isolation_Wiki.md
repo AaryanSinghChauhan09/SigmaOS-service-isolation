@@ -4,7 +4,7 @@ service isolation
 
 ## Component contract
 
-- **Provides:** component
+- **Provides:** `sigmaos-service-isolation`
 - **Maturity:** Implemented
 - **Language:** rust
 
